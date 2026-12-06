@@ -125,6 +125,19 @@ CREATE TABLE IF NOT EXISTS shadow_holds (
     created_at TEXT NOT NULL,
     FOREIGN KEY (lot_id) REFERENCES ship_lots(id)
 );
+
+CREATE TABLE IF NOT EXISTS tally_align_audits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lot_id INTEGER NOT NULL,
+    in_tube_count INTEGER NOT NULL,
+    requested_out_tube_count INTEGER NOT NULL,
+    delta_tubes INTEGER NOT NULL,
+    promoted INTEGER NOT NULL DEFAULT 0,
+    closed INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (lot_id) REFERENCES ship_lots(id)
+);
 """
 
 TABLE_NAMES = [
@@ -138,4 +151,5 @@ TABLE_NAMES = [
     "maint_plates",
     "mutex_events",
     "shadow_holds",
+    "tally_align_audits",
 ]

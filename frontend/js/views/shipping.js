@@ -97,6 +97,8 @@
                   h("th", {}, "批次"),
                   h("th", {}, "入窑"),
                   h("th", {}, "出窑"),
+                  h("th", {}, "对齐灯"),
+                  h("th", {}, "差额"),
                   h("th", {}, "应力"),
                   h("th", {}, "合格章"),
                   h("th", {}, "状态"),
@@ -106,10 +108,27 @@
                 "tbody",
                 {},
                 lots.value.map(function (l) {
+                  // 对齐灯只以后端 aligned 为准，前端禁止自行比较两列点亮。
+                  const lampOn = l.aligned === true;
+                  const delta =
+                    l.count_delta == null ? "—" : l.count_delta === 0 ? "0" : "差 " + l.count_delta + " 支";
                   return h("tr", { key: l.id }, [
                     h("td", {}, l.lot_code),
                     h("td", {}, l.in_tube_count),
                     h("td", {}, l.out_tube_count != null ? l.out_tube_count : "—"),
+                    h(
+                      "td",
+                      {},
+                      h(
+                        "span",
+                        {
+                          class: "align-lamp " + (lampOn ? "lamp-ok" : "lamp-bad"),
+                          "data-aligned": lampOn ? "1" : "0",
+                        },
+                        lampOn ? "已对齐" : "未对齐"
+                      )
+                    ),
+                    h("td", { class: lampOn ? "" : "delta-open" }, delta),
                     h("td", {}, l.stress_checked ? "已检" : "未检"),
                     h("td", {}, l.stamp_applied ? "已盖" : "未盖"),
                     h("td", {}, l.ship_status),

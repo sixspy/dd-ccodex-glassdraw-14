@@ -267,3 +267,29 @@ table.data th {
   font-size: 0.85rem;
   color: var(--steel-400);
 }
+
+.align-lamp {
+  display: inline-block;
+  padding: 0.15rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.align-lamp.lamp-ok {
+  background: #d5f5e3;
+  color: #186a3b;
+  border: 1px solid var(--accent);
+}
+
+.align-lamp.lamp-bad {
+  background: #fadbd8;
+  color: #7b241c;
+  border: 1px solid var(--danger);
+}
+
+td.delta-open {
+  color: var(--danger);
+  font-weight: 600;
+}

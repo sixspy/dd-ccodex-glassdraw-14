@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
+from backend.audit.service import close_open_entries, record_tally_entry
 from backend.db.connection import UTC_FMT, fetch_all, fetch_one, get_connection
 from backend.stubs.registry import run_cut_checks
 
@@ -20,10 +22,18 @@ def list_lots(status: str | None = None) -> list[dict[str, Any]]:
         LEFT JOIN furnace_runs r ON r.id = l.run_id
         """
         if status:
-            return fetch_all(conn, sql + " WHERE l.ship_status = ? ORDER BY l.id DESC", (status,))
-        return fetch_all(conn, sql + " ORDER BY l.id DESC LIMIT 200")
+            rows = fetch_all(conn, sql + " WHERE l.ship_status = ? ORDER BY l.id DESC", (status,))
+        else:
+            rows = fetch_all(conn, sql + " ORDER BY l.id DESC LIMIT 200")
     finally:
         conn.close()
+    # 对齐灯只许由库里两列的真实关系计算，页面不得自行判平。
+    for row in rows:
+        in_count = int(row["in_tube_count"])
+        out_count = row["out_tube_count"]
+        row["count_delta"] = None if out_count is None else in_count - int(out_count)
+        row["aligned"] = out_count is not None and int(out_count) == in_count
+    return rows
 
 
 def list_slots() -> list[dict[str, Any]]:
@@ -79,23 +89,73 @@ def create_ship_lot(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def align_out_count(lot_id: int, out_count: int) -> dict[str, Any]:
-    lot = _get_lot(lot_id)
-    if not lot:
-        return {"ok": False, "reason": "批次不存在"}
-    ctx = {"count_mismatch": 1 if int(lot["in_tube_count"]) != out_count else 0}
-    cuts = run_cut_checks("ship_lot", {**ctx, "wrong_ship_flag": lot.get("wrong_ship_flag", 0)})
-    if any(c.get("block") for c in cuts if c.get("cut") == "入窑支数与出窑支数须同笔对齐"):
-        return {"ok": False, "reason": "入窑支数与出窑支数须同笔对齐", "cuts": cuts}
+    """入窑支数与出窑支数同笔对齐（切口 14 主链路）。
+
+    甲写法：读取、差额判定、正式计数写入、编年留痕全部收进同一个数据库
+    写事务（BEGIN IMMEDIATE 立即取写锁，消灭两连接间的 TOCTOU 窗口）。
+      - 差额存在：守卫 UPDATE 零行命中，正式计数零改，只落影子对齐条，回滚
+        正式计数路径后提交编年；
+      - 两边相等：守卫 UPDATE 命中一行，原子升正正式计数，同事务闭合旧影子条
+        并写升正编年。
+    全系统只有这一种对齐落库口径，不会出现计数已改平而影子条仍挂差额。
+    """
     conn = get_connection()
     try:
-        conn.execute(
-            "UPDATE ship_lots SET out_tube_count = ?, updated_at = ? WHERE id = ?",
-            (out_count, _utc_now(), lot_id),
+        conn.execute("BEGIN IMMEDIATE")
+        lot = fetch_one(conn, "SELECT * FROM ship_lots WHERE id = ?", (lot_id,))
+        if not lot:
+            conn.rollback()
+            return {"ok": False, "reason": "批次不存在"}
+        in_count = int(lot["in_tube_count"])
+        ctx = {"count_mismatch": 1 if in_count != out_count else 0}
+        cuts = run_cut_checks("ship_lot", {**ctx, "wrong_ship_flag": lot.get("wrong_ship_flag", 0)})
+        if any(c.get("block") for c in cuts if c.get("cut") == "入窑支数与出窑支数须同笔对齐"):
+            # 差额：正式计数零改，只写影子对齐条留痕，差额十二支不许被吃掉。
+            entry = record_tally_entry(conn, lot_id, in_count, out_count, promoted=False)
+            conn.commit()
+            return {
+                "ok": False,
+                "reason": "入窑支数与出窑支数须同笔对齐",
+                "cuts": cuts,
+                "count_delta": in_count - out_count,
+                "audit_entry": entry,
+            }
+        # 守卫 UPDATE：WHERE 内再次要求两列相等，锁内复核，并发差额笔只能零行命中。
+        cur = conn.execute(
+            "UPDATE ship_lots SET out_tube_count = ?, updated_at = ?"
+            " WHERE id = ? AND in_tube_count = ?",
+            (out_count, _utc_now(), lot_id, out_count),
         )
+        if cur.rowcount != 1:
+            # 锁内复核发现差额（典型并发交错）：正式计数事务整体回滚、零改，
+            # 回滚后用独立事务只补影子编年，绝不让差额十二支无声消失。
+            conn.rollback()
+            conn.close()
+            shadow_conn = get_connection()
+            try:
+                entry = record_tally_entry(shadow_conn, lot_id, in_count, out_count, promoted=False)
+                shadow_conn.commit()
+            finally:
+                shadow_conn.close()
+            return {
+                "ok": False,
+                "reason": "入窑支数与出窑支数须同笔对齐",
+                "count_delta": in_count - out_count,
+                "audit_entry": entry,
+            }
+        closed_shadow = close_open_entries(conn, lot_id)
+        entry = record_tally_entry(conn, lot_id, in_count, out_count, promoted=True)
         conn.commit()
-        return {"ok": True, "lot": _get_lot(lot_id)}
+        refreshed = _get_lot(lot_id)
+        return {"ok": True, "lot": refreshed, "audit_entry": entry, "closed_shadow_entries": closed_shadow}
+    except Exception:
+        conn.rollback()
+        raise
     finally:
-        conn.close()
+        try:
+            conn.close()
+        except sqlite3.ProgrammingError:  # 守卫失败分支已提前关闭
+            pass
 
 
 def apply_pass_stamp(lot_id: int, stress_mpa: float, stamper_id: int) -> dict[str, Any]:
@@ -215,10 +275,24 @@ def shipping_dashboard() -> dict[str, Any]:
         stamped = fetch_one(conn, "SELECT COUNT(*) AS c FROM ship_lots WHERE stamp_applied = 1")
         in_kiln = fetch_one(conn, "SELECT COUNT(*) AS c FROM ship_lots WHERE ship_status = 'in_kiln'")
         slots = fetch_all(conn, "SELECT slot_code, occupied_count, capacity_tubes FROM kiln_slots")
+        # 差额口径：出窑列缺失或两列不等即为未对齐；未对齐支数按在窑差额求和，
+        # 未出窑的批次按入窑全数计入（仍在窑位上，一支都不能被悄悄抹平）。
+        misaligned = fetch_one(
+            conn,
+            "SELECT COUNT(*) AS c FROM ship_lots"
+            " WHERE out_tube_count IS NULL OR out_tube_count <> in_tube_count",
+        )
+        open_delta = fetch_one(
+            conn,
+            "SELECT COALESCE(SUM(in_tube_count - COALESCE(out_tube_count, 0)), 0) AS d FROM ship_lots"
+            " WHERE out_tube_count IS NULL OR out_tube_count <> in_tube_count",
+        )
         return {
             "stamped_lots": stamped["c"] if stamped else 0,
             "in_kiln_lots": in_kiln["c"] if in_kiln else 0,
             "slots": slots,
+            "misaligned_lots": misaligned["c"] if misaligned else 0,
+            "open_count_delta_tubes": open_delta["d"] if open_delta else 0,
         }
     finally:
         conn.close()
